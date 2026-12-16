@@ -4,6 +4,7 @@ import json
 import re
 import sqlite3
 import threading
+import uuid
 from collections import Counter
 from dataclasses import asdict
 from pathlib import Path
@@ -62,12 +63,15 @@ class Library:
     directory named by a hash of their id, so an odd id can never become a path."""
 
     def __init__(self, root: str, db_path: str, model, max_documents: int = 30,
-                 max_bytes: int = 15 * 1024 * 1024) -> None:
+                 max_bytes: int = 15 * 1024 * 1024, repository=None) -> None:
         self.root, self.db_path, self.model = Path(root), db_path, model
         self.max_documents, self.max_bytes = max_documents, max_bytes
+        self.repository = repository
         self._indexes: dict[str, UserIndex] = {}
         self._maps: dict[str, dict] = {}
         self._lock = threading.RLock()
+        if repository is not None:
+            return
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
         with self._connect() as conn:
             conn.execute(
@@ -113,6 +117,12 @@ class Library:
     def known_files(self, user: str, file_hashes: list[str]) -> dict[str, dict]:
         """Which of these file hashes are already in the library (so the browser can say so before uploading)."""
         found = {}
+        if self.repository is not None:
+            for value in set(file_hashes):
+                existing = self.repository.duplicate_file(user, value)
+                if existing:
+                    found[value] = existing
+            return found
         for value in set(file_hashes):
             existing = self._duplicate(user, "file_hash", value)
             if existing:
@@ -125,6 +135,8 @@ class Library:
     # ---- documents -----------------------------------------------------------------
 
     def documents(self, user: str) -> list[dict]:
+        if self.repository is not None:
+            return self.repository.documents(user)
         with self._connect() as conn:
             rows = conn.execute("SELECT doc_id, name, kind, chunks, created_at FROM documents WHERE user_id = ? "
                                 "ORDER BY created_at DESC, doc_id", (user,)).fetchall()
@@ -133,6 +145,8 @@ class Library:
     def fingerprint(self, user: str) -> str:
         """Changes whenever the user's documents change. Cached answers are keyed by it, so an answer written
         before a document was added or deleted is never served afterwards."""
+        if self.repository is not None:
+            return self.repository.fingerprint(user)
         with self._connect() as conn:
             rows = conn.execute("SELECT doc_id, created_at FROM documents WHERE user_id = ? ORDER BY doc_id",
                                 (user,)).fetchall()
@@ -149,9 +163,16 @@ class Library:
             raise LibraryError(f"The file is larger than {self.max_bytes // (1024 * 1024)} MB.")
         with self._lock:
             file_hash = hashlib.sha256(data).hexdigest()
-            same = self._duplicate(user, "file_hash", file_hash)
-            if same:
-                raise DuplicateDocument(same)
+            if self.repository is not None:
+                same = self.repository.duplicate_file(user, file_hash)
+                if same:
+                    raise DuplicateDocument(same)
+                if self.repository.count(user) >= self.max_documents:
+                    raise LibraryError(f"Your library is full ({self.max_documents} documents). Delete one first.")
+            if self.repository is None:
+                same = self._duplicate(user, "file_hash", file_hash)
+                if same:
+                    raise DuplicateDocument(same)
             existing = {d["id"] for d in self.documents(user)}
             if len(existing) >= self.max_documents:
                 raise LibraryError(f"Your library is full ({self.max_documents} documents). Delete one first.")
@@ -163,9 +184,77 @@ class Library:
             folder.mkdir(parents=True, exist_ok=True)
             chunks = self._parse(data, doc_id, extension)  # checked in memory: a bad file never touches the disk
             text_hash = text_fingerprint(chunks)
-            same = self._duplicate(user, "text_hash", text_hash)
-            if same:
-                raise DuplicateDocument(same)
+            if self.repository is not None:
+                same = self.repository.duplicate_text(user, text_hash)
+                if same:
+                    raise DuplicateDocument(same)
+            if self.repository is None:
+                same = self._duplicate(user, "text_hash", text_hash)
+                if same:
+                    raise DuplicateDocument(same)
+            if self.repository is not None:
+                folder = self._dir(user)
+                folder.mkdir(parents=True, exist_ok=True)
+                storage_suffix = uuid.uuid4().hex
+                relative_original = (folder / f"{doc_id}-{storage_suffix}{extension}").relative_to(self.root).as_posix()
+                relative_chunks = (folder / f"{doc_id}-{storage_suffix}.chunks.json").relative_to(self.root).as_posix()
+                original_path = folder / f"{doc_id}-{storage_suffix}{extension}"
+                chunk_path = folder / f"{doc_id}-{storage_suffix}.chunks.json"
+                if original_path.exists() or chunk_path.exists():
+                    raise LibraryError("A document with this storage identifier already exists.")
+
+                original_tmp = original_path.with_name(original_path.name + ".tmp")
+                chunks_tmp = chunk_path.with_name(chunk_path.name + ".tmp")
+                try:
+                    original_tmp.write_bytes(data)
+                    chunks_tmp.write_text(
+                        json.dumps([asdict(c) for c in chunks]),
+                        encoding="utf-8",
+                    )
+                    original_tmp.replace(original_path)
+                    chunks_tmp.replace(chunk_path)
+                    mime_type = "application/pdf" if extension == ".pdf" else "text/plain"
+                    try:
+                        result = self.repository.add(
+                            user=user,
+                            doc_id=doc_id,
+                            name=filename[:200],
+                            kind=extension[1:],
+                            file_hash=file_hash,
+                            text_hash=text_hash,
+                            chunk_count=len(chunks),
+                            storage_key=relative_original,
+                            chunks_storage_key=relative_chunks,
+                            mime_type=mime_type,
+                            file_size_bytes=len(data),
+                            max_documents=self.max_documents,
+                        )
+                    except RuntimeError as exc:
+                        if str(exc) == "duplicate-file":
+                            raise DuplicateDocument(same or {"id": doc_id, "name": filename}) from None
+                        if str(exc) == "duplicate-text":
+                            raise DuplicateDocument(same or {"id": doc_id, "name": filename}) from None
+                        if str(exc) == "library-full":
+                            raise LibraryError(f"Your library is full ({self.max_documents} documents). Delete one first.") from None
+                        raise
+                    except Exception:
+                        original_path.unlink(missing_ok=True)
+                        chunk_path.unlink(missing_ok=True)
+                        raise
+                except Exception:
+                    original_tmp.unlink(missing_ok=True)
+                    chunks_tmp.unlink(missing_ok=True)
+                    original_path.unlink(missing_ok=True)
+                    chunk_path.unlink(missing_ok=True)
+                    raise
+
+                self._maps.pop(user, None)
+                index = self._indexes.get(user)
+                if index is not None:
+                    vectors = self.model.encode([c.text for c in chunks], normalize_embeddings=True)
+                    index.vectors = np.vstack([index.vectors, vectors]) if index.chunks else vectors
+                    index.chunks = index.chunks + chunks
+                return result
             (folder / f"{doc_id}{extension}").write_bytes(data)
             (folder / f"{doc_id}.chunks.json").write_text(json.dumps([asdict(c) for c in chunks]), encoding="utf-8")
             with self._connect() as conn:
@@ -198,6 +287,27 @@ class Library:
 
     def delete(self, user: str, doc_id: str) -> bool:
         with self._lock:
+            if self.repository is not None:
+                metadata = self.repository.retrieve(user, doc_id)
+                if metadata is None:
+                    return False
+                removed = self.repository.delete(user, doc_id)
+                if not removed:
+                    return False
+                for key in (metadata.get("storage_key"), metadata.get("chunks_storage_key")):
+                    if not key:
+                        continue
+                    path = (self.root / key).resolve()
+                    root = self.root.resolve()
+                    if path.is_relative_to(root) and path.is_file():
+                        path.unlink(missing_ok=True)
+                self._maps.pop(user, None)
+                index = self._indexes.get(user)
+                if index is not None:
+                    keep = np.array([c.document_id != doc_id for c in index.chunks], dtype=bool)
+                    index.chunks = [c for c, k in zip(index.chunks, keep) if k]
+                    index.vectors = index.vectors[keep]
+                return True
             with self._connect() as conn:
                 removed = conn.execute("DELETE FROM documents WHERE user_id = ? AND doc_id = ?",
                                        (user, doc_id)).rowcount > 0
@@ -226,8 +336,16 @@ class Library:
             if user not in self._indexes:
                 chunks: list[Chunk] = []
                 for doc in self.documents(user):
-                    path = self._dir(user) / f"{doc['id']}.chunks.json"
-                    if path.exists():
+                    if self.repository is not None:
+                        metadata = self.repository.retrieve(user, doc["id"])
+                        path = (
+                            self.root / metadata["chunks_storage_key"]
+                            if metadata and metadata.get("chunks_storage_key")
+                            else None
+                        )
+                    else:
+                        path = self._dir(user) / f"{doc['id']}.chunks.json"
+                    if path is not None and path.exists():
                         chunks.extend(Chunk(**c) for c in json.loads(path.read_text(encoding="utf-8")))
                 if not chunks:
                     return None

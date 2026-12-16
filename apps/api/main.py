@@ -12,6 +12,7 @@ from apps.api.schemas import (AskRequest, AskResponse, RenameChat, ResearchReque
 from apps.api.auth import Auth
 from apps.api.job_store import InMemoryJobStore
 from chats.store import ChatStore
+from repositories.chat_repository import ChatRepository
 from core.interfaces import LLM, Retriever
 from core.schemas import SearchResult
 from library.store import DuplicateDocument, Library, LibraryError
@@ -44,7 +45,7 @@ def to_source(result: SearchResult) -> SourceItem:
 def create_app(retriever: Retriever | None, llm: LLM, cache=None,
                agent_factory: Callable | None = None, quota: TokenQuota | None = None,
                job_store=None, auth: Auth | None = None, library: Library | None = None,
-               chats: ChatStore | None = None, user_agent_factory: Callable | None = None) -> FastAPI:
+               chats: ChatStore | ChatRepository | None = None, user_agent_factory: Callable | None = None) -> FastAPI:
     """Build the API from whichever retriever, LLM, cache, agent and quota we are given.
 
     With a `library`, every user searches only their own documents (`retriever` is then unused). Without one,
@@ -181,7 +182,7 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
     def ask(req: AskRequest, user: str = Depends(identify)):
         return answer_question(user, req.question, req.k)
 
-    def run_job(job_id: str, question: str, user: str, message_id: int | None = None) -> None:
+    def run_job(job_id: str, question: str, user: str, message_id: int | str | None = None) -> None:
         def on_call(record) -> None:  # progress: record each tool call the moment it happens
             info = ToolCallInfo(step=record.step, tool=record.tool, arguments=record.arguments, is_error=record.is_error)
             current = jobs.get(job_id)
@@ -269,7 +270,7 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
     # ---- saved chats ----------------------------------------------------------------
 
     if chats is not None:
-        def chat_or_404(user: str, chat_id: int) -> dict:
+        def chat_or_404(user: str, chat_id: str) -> dict:
             chat = chats.get(user, chat_id)
             if chat is None:  # someone else's chat looks exactly like a missing one
                 raise HTTPException(status_code=404, detail="unknown chat")
@@ -284,17 +285,17 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
             return chats.create(user)
 
         @app.get("/chats/{chat_id}")
-        def get_chat(chat_id: int, user: str = Depends(identify)):
+        def get_chat(chat_id: str, user: str = Depends(identify)):
             return chat_or_404(user, chat_id)
 
         @app.patch("/chats/{chat_id}")
-        def rename_chat(chat_id: int, req: RenameChat, user: str = Depends(identify)):
+        def rename_chat(chat_id: str, req: RenameChat, user: str = Depends(identify)):
             if not chats.rename(user, chat_id, req.title):
                 raise HTTPException(status_code=404, detail="unknown chat")
             return chat_or_404(user, chat_id)
 
         @app.delete("/chats/{chat_id}")
-        def delete_chat(chat_id: int, user: str = Depends(identify)):
+        def delete_chat(chat_id: str, user: str = Depends(identify)):
             if not chats.delete(user, chat_id):
                 raise HTTPException(status_code=404, detail="unknown chat")
             return {"ok": True}
@@ -316,7 +317,7 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
                 quota.record(user, getattr(llm, "tokens_used", 0) - before)
             return rewritten if 0 < len(rewritten) <= 300 else question
 
-        def begin_turn(user: str, chat_id: int, req: SendMessage) -> str:
+        def begin_turn(user: str, chat_id: str, req: SendMessage) -> str:
             """Checks the chat is usable, saves the user's message, and returns the earlier conversation as text."""
             chat = chat_or_404(user, chat_id)
             if any(m["status"] == "running" for m in chat["messages"]):
@@ -339,7 +340,7 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
                     "sources": [s.model_dump() for s in result.sources]}
 
         @app.post("/chats/{chat_id}/stream")
-        def stream_message(chat_id: int, req: SendMessage, user: str = Depends(identify)):
+        def stream_message(chat_id: str, req: SendMessage, user: str = Depends(identify)):
             """Answer in Ask mode as a stream of server-sent events: sources, then text pieces, then the saved chat."""
             if req.mode != "ask":
                 raise HTTPException(status_code=400, detail="Only Ask mode streams; Research runs in the background.")
@@ -386,7 +387,7 @@ def create_app(retriever: Retriever | None, llm: LLM, cache=None,
                                      headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
         @app.post("/chats/{chat_id}/messages")
-        def send_message(chat_id: int, req: SendMessage, background: BackgroundTasks, user: str = Depends(identify)):
+        def send_message(chat_id: str, req: SendMessage, background: BackgroundTasks, user: str = Depends(identify)):
             turns = begin_turn(user, chat_id, req)
 
             def reply(content: str, status: str = "done", meta: dict | None = None) -> None:
